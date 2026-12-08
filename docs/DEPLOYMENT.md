@@ -2,7 +2,7 @@
 
 一个面向 TongCraft 玩家、可在网页和 [TongCraft Sync](https://github.com/TongCraft/tongcraft-sync) 模组中浏览的 `.litematic` 素材库。网页公开浏览和下载；已通过 Sync 邀请的成员可以上传，校验成功后立即公开。项目代码放在 GitHub，蓝图文件放在 Cloudflare R2，目录和网页会话放在 D1。
 
-测试站点：[投影素材库根站](https://tongcraft.github.io/) · [项目路径](https://tongcraft.github.io/tongcraft-schematics/) · [Cloudflare API](https://tongcraft-schematics.3159415804.workers.dev/api/health) · [旧地址](https://library.weiuou.top) · [同步服务状态](https://sync.weiuou.top/health)。
+测试站点：[投影素材库](https://tongcraft.github.io/schematics/) · [根路径跳转](https://tongcraft.github.io/) · [项目路径](https://tongcraft.github.io/tongcraft-schematics/) · [Cloudflare API](https://tongcraft-schematics.3159415804.workers.dev/api/health) · [旧地址](https://library.weiuou.top) · [同步服务状态](https://sync.weiuou.top/health)。
 
 ## 架构
 
@@ -105,11 +105,11 @@ Cloudflare Worker 的 Custom Domain 会为 `library.weiuou.top` 创建相应 DNS
 
 ### GitHub Pages 前端
 
-根站由 `TongCraft/tongcraft.github.io` 仓库发布到 `https://tongcraft.github.io/`；本仓库的 [pages.yml](../.github/workflows/pages.yml) 继续把 `web/` 发布到项目路径 `https://tongcraft.github.io/tongcraft-schematics/`。两个 workflow 都只发布 HTML/CSS/JS，不发布 `web/assets/`；3D 资源继续由 Cloudflare 提供。根站保存的是 `web/` 静态外壳的副本，修改前端后需要同步到根站仓库并重新运行部署。
+`TongCraft/tongcraft.github.io` 仓库把静态前端发布到 `https://tongcraft.github.io/schematics/`，根路径跳转到该地址；本仓库的 [pages.yml](../.github/workflows/pages.yml) 继续把 `web/` 发布到项目路径 `https://tongcraft.github.io/tongcraft-schematics/`。两个 workflow 都只发布 HTML/CSS/JS，不发布 `web/assets/`；3D 资源继续由 Cloudflare 提供。根站仓库的 `schematics/` 保存的是 `web/` 静态外壳的副本，修改前端后需要同步到根站仓库并重新运行部署。
 
 前端通过 `config.js` 读取后端地址。`pages.yml` 会用仓库变量 `TONGCRAFT_API_BASE` 生成这个文件，未设置时默认 `https://tongcraft-schematics.3159415804.workers.dev`。Cloudflare Worker 默认允许 `https://tongcraft.github.io` 的 CORS 请求；如果以后换用自定义前端域名，设置 Worker 变量 `FRONTEND_ORIGINS`（逗号分隔）即可，不需要改代码。
 
-Sync 服务的网页票据地址（`TONGCRAFT_LIBRARY_URL`，Cloudflare 版为 `LIBRARY_URL`）应指向根站 `https://tongcraft.github.io/`；项目路径 `https://tongcraft.github.io/tongcraft-schematics/` 仍兼容。模组内浏览目录仍可直接请求 Cloudflare API；如果要彻底不再使用个人域名，把模组的 `libraryUrl`/`tongcraft.libraryUrl` 指向 `https://tongcraft-schematics.3159415804.workers.dev`。旧地址 `library.weiuou.top` 保留为同源兼容入口，不再作为对外链接。
+Sync 服务的网页票据地址（`TONGCRAFT_LIBRARY_URL`，Cloudflare 版为 `LIBRARY_URL`）应指向 `https://tongcraft.github.io/schematics/`；根路径会跳转，项目路径 `https://tongcraft.github.io/tongcraft-schematics/` 仍兼容。模组内浏览目录仍可直接请求 Cloudflare API；如果要彻底不再使用个人域名，把模组的 `libraryUrl`/`tongcraft.libraryUrl` 指向 `https://tongcraft-schematics.3159415804.workers.dev`。旧地址 `library.weiuou.top` 保留为同源兼容入口，不再作为对外链接。
 
 GitHub Pages 不支持自定义响应头，因此前端页面没有 Cloudflare 的 CSP/HSTS；API 和静态资源仍受 Worker 的 `_headers` 约束。页面只加载同源脚本和配置的 Cloudflare 资源。
 
