@@ -25,19 +25,27 @@
     "render:local": "tsx scripts/render-local.ts"
   },
   "devDependencies": {
-    "@cloudflare/workers-types": "5.20261008.1",
+    "@cloudflare/workers-types": "5.20261207.1",
     "@types/node": "26.6.4",
     "@types/three": "0.183.1",
     "esbuild": "0.28.2",
     "prettier": "^3.9.9",
     "tsx": "4.23.15",
     "typescript": "7.0.2",
-    "wrangler": "4.148.0"
+    "wrangler": "4.171.1"
   },
   "overrides": {
     "sharp": "0.35.5",
     "node-gyp": "12.4.0",
-    "tar": "7.5.22"
+    "tar": "8.1.5",
+    "follow-redirects": "1.16.3",
+    "ws": "8.23.1",
+    "undici": "7.30.5",
+    "gl": {
+      "node-gyp": {
+        "undici": "6.29.2"
+      }
+    }
   },
   "dependencies": {
     "block-model-renderer": "2.20.0",
