@@ -1,6 +1,6 @@
 # Public API
 
-Base URL: `https://tongcraft-schematics.3159415804.workers.dev`. The public frontend is `https://tongcraft.github.io/tongcraft-schematics/`; `https://library.weiuou.top` remains a same-origin compatibility host. Responses are JSON except for original `.litematic` files and PNG previews. Errors use `{ "error": "message" }` and an appropriate HTTP status.
+Base URL: `https://tongcraft-schematics.3159415804.workers.dev`. The public frontend is `https://tongcraft.github.io/`; `https://tongcraft.github.io/tongcraft-schematics/` and `https://library.weiuou.top` remain compatibility hosts. Responses are JSON except for original `.litematic` files and PNG previews. Errors use `{ "error": "message" }` and an appropriate HTTP status.
 
 | Method   | Path                                 | Description                                                                                     |
 | -------- | ------------------------------------ | ----------------------------------------------------------------------------------------------- |
