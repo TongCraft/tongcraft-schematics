@@ -6,6 +6,7 @@ interface Env {
   FILES: R2Bucket;
   ASSETS: Fetcher;
   SYNC_API_URL?: string;
+  FRONTEND_ORIGINS?: string;
 }
 
 interface Member {
@@ -127,9 +128,42 @@ function json(
   });
 }
 
-function assertOrigin(request: Request): void {
-  if (request.headers.get("Origin") !== new URL(request.url).origin)
-    throw new ApiError(403, "请求来源无效");
+const FRONTEND_ORIGINS = ["https://tongcraft.github.io"];
+
+function allowedOrigin(request: Request, env: Env): string | null {
+  const origin = request.headers.get("Origin");
+  if (!origin) return null;
+  if (origin === new URL(request.url).origin) return origin;
+  if (FRONTEND_ORIGINS.includes(origin)) return origin;
+  if (
+    env.FRONTEND_ORIGINS?.split(",")
+      .map((value) => value.trim())
+      .filter(Boolean)
+      .includes(origin)
+  )
+    return origin;
+  if (/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)) return origin;
+  return null;
+}
+
+function corsHeaders(
+  request: Request,
+  env: Env,
+): Record<string, string> | null {
+  const origin = allowedOrigin(request, env);
+  if (!origin) return null;
+  return {
+    "Access-Control-Allow-Origin": origin,
+    "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization",
+    "Access-Control-Expose-Headers": "Content-Length, X-Content-SHA256",
+    "Access-Control-Max-Age": "86400",
+    Vary: "Origin",
+  };
+}
+
+function assertOrigin(request: Request, env: Env): void {
+  if (!allowedOrigin(request, env)) throw new ApiError(403, "请求来源无效");
 }
 
 function field(value: unknown, label: string, max: number): string {
@@ -212,15 +246,28 @@ function cookieValue(request: Request): string | null {
   return match?.[1] ?? null;
 }
 
+function bearerToken(request: Request): string | null {
+  const match = request.headers
+    .get("Authorization")
+    ?.match(/^Bearer ([A-Za-z0-9_-]{43})$/);
+  return match?.[1] ?? null;
+}
+
 async function session(request: Request, env: Env): Promise<Member | null> {
-  const token = cookieValue(request);
-  if (!token) return null;
-  const row = await env.DB.prepare(
-    "SELECT uuid, name, role FROM web_sessions WHERE token_hash=? AND expires_at>?",
-  )
-    .bind(await digest(token), Date.now())
-    .first<Member>();
-  return row?.role === "admin" || row?.role === "member" ? row : null;
+  const tokens = new Set(
+    [bearerToken(request), cookieValue(request)].filter(
+      (token): token is string => Boolean(token),
+    ),
+  );
+  for (const token of tokens) {
+    const row = await env.DB.prepare(
+      "SELECT uuid, name, role FROM web_sessions WHERE token_hash=? AND expires_at>?",
+    )
+      .bind(await digest(token), Date.now())
+      .first<Member>();
+    if (row?.role === "admin" || row?.role === "member") return row;
+  }
+  return null;
 }
 
 async function requireSession(request: Request, env: Env): Promise<Member> {
@@ -230,7 +277,7 @@ async function requireSession(request: Request, env: Env): Promise<Member> {
 }
 
 async function exchangeTicket(request: Request, env: Env): Promise<Response> {
-  assertOrigin(request);
+  assertOrigin(request, env);
   if (!env.SYNC_API_URL) throw new ApiError(503, "Sync 登录服务尚未配置");
   const input = (await request.json().catch(() => null)) as {
     ticket?: unknown;
@@ -272,7 +319,7 @@ async function exchangeTicket(request: Request, env: Env): Promise<Response> {
       Date.now() + 60 * 60 * 1000,
     )
     .run();
-  return json({ member: profile }, 200, {
+  return json({ member: profile, token }, 200, {
     "Set-Cookie": `${SESSION_COOKIE}=${token}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=3600`,
   });
 }
@@ -338,7 +385,7 @@ async function getItem(id: string, env: Env): Promise<ItemRow> {
 }
 
 async function upload(request: Request, env: Env): Promise<Response> {
-  assertOrigin(request);
+  assertOrigin(request, env);
   const member = await requireSession(request, env);
   const length = Number(request.headers.get("Content-Length"));
   if (length > MAX_FILE_BYTES + MAX_PREVIEW_BYTES + 32_768)
@@ -457,7 +504,7 @@ async function removeItem(
   id: string,
   env: Env,
 ): Promise<Response> {
-  assertOrigin(request);
+  assertOrigin(request, env);
   const member = await requireSession(request, env);
   const row = await getItem(id, env);
   if (row.owner_uuid !== member.uuid && member.role !== "admin")
@@ -520,68 +567,83 @@ async function downloadPreview(
   return response;
 }
 
+async function handleRequest(request: Request, env: Env): Promise<Response> {
+  const url = new URL(request.url);
+  const path = url.pathname;
+  try {
+    if (path === "/api/health" && request.method === "GET")
+      return json({
+        ok: true,
+        protocol: 1,
+        loginAvailable: Boolean(env.SYNC_API_URL),
+      });
+    if (path === "/api/usage" && request.method === "GET")
+      return await usage(request, env);
+    if (path === "/api/session" && request.method === "GET")
+      return json({ member: await session(request, env) });
+    if (path === "/api/session" && request.method === "DELETE") {
+      assertOrigin(request, env);
+      const token = bearerToken(request) ?? cookieValue(request);
+      if (token)
+        await env.DB.prepare("DELETE FROM web_sessions WHERE token_hash=?")
+          .bind(await digest(token))
+          .run();
+      return json({ ok: true }, 200, {
+        "Set-Cookie": `${SESSION_COOKIE}=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0`,
+      });
+    }
+    if (path === "/api/session/exchange" && request.method === "POST")
+      return await exchangeTicket(request, env);
+    if (path === "/api/items" && request.method === "GET")
+      return await listItems(url, env);
+    if (path === "/api/items" && request.method === "POST")
+      return await upload(request, env);
+    const match = path.match(
+      /^\/api\/items\/([a-f0-9-]{36})(?:\/(file|preview))?$/,
+    );
+    if (match) {
+      const row = await getItem(match[1], env);
+      if (match[2] === "file" && request.method === "GET")
+        return await downloadItem(row, env);
+      if (match[2] === "preview" && request.method === "GET")
+        return await downloadPreview(request, row, env);
+      if (!match[2] && request.method === "GET")
+        return json({ item: item(row, true) });
+      if (!match[2] && request.method === "DELETE")
+        return await removeItem(request, row.id, env);
+    }
+    if (path.startsWith("/api/")) throw new ApiError(404, "接口不存在");
+    if (
+      request.method === "GET" &&
+      (path === "/login" || /^\/items\/[a-f0-9-]{36}$/.test(path))
+    )
+      return env.ASSETS.fetch(new Request(new URL("/", request.url), request));
+    return env.ASSETS.fetch(request);
+  } catch (error) {
+    if (error instanceof ApiError)
+      return json({ error: error.message }, error.status);
+    if (error instanceof SchematicError)
+      return json({ error: error.message }, 400);
+    console.error("Request failed", error);
+    return json({ error: "服务暂时不可用" }, 500);
+  }
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
-    const url = new URL(request.url);
-    const path = url.pathname;
-    try {
-      if (path === "/api/health" && request.method === "GET")
-        return json({
-          ok: true,
-          protocol: 1,
-          loginAvailable: Boolean(env.SYNC_API_URL),
-        });
-      if (path === "/api/usage" && request.method === "GET")
-        return await usage(request, env);
-      if (path === "/api/session" && request.method === "GET")
-        return json({ member: await session(request, env) });
-      if (path === "/api/session" && request.method === "DELETE") {
-        assertOrigin(request);
-        const token = cookieValue(request);
-        if (token)
-          await env.DB.prepare("DELETE FROM web_sessions WHERE token_hash=?")
-            .bind(await digest(token))
-            .run();
-        return json({ ok: true }, 200, {
-          "Set-Cookie": `${SESSION_COOKIE}=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0`,
-        });
-      }
-      if (path === "/api/session/exchange" && request.method === "POST")
-        return await exchangeTicket(request, env);
-      if (path === "/api/items" && request.method === "GET")
-        return await listItems(url, env);
-      if (path === "/api/items" && request.method === "POST")
-        return await upload(request, env);
-      const match = path.match(
-        /^\/api\/items\/([a-f0-9-]{36})(?:\/(file|preview))?$/,
-      );
-      if (match) {
-        const row = await getItem(match[1], env);
-        if (match[2] === "file" && request.method === "GET")
-          return await downloadItem(row, env);
-        if (match[2] === "preview" && request.method === "GET")
-          return await downloadPreview(request, row, env);
-        if (!match[2] && request.method === "GET")
-          return json({ item: item(row, true) });
-        if (!match[2] && request.method === "DELETE")
-          return await removeItem(request, row.id, env);
-      }
-      if (path.startsWith("/api/")) throw new ApiError(404, "接口不存在");
-      if (
-        request.method === "GET" &&
-        (path === "/login" || /^\/items\/[a-f0-9-]{36}$/.test(path))
-      )
-        return env.ASSETS.fetch(
-          new Request(new URL("/", request.url), request),
-        );
-      return env.ASSETS.fetch(request);
-    } catch (error) {
-      if (error instanceof ApiError)
-        return json({ error: error.message }, error.status);
-      if (error instanceof SchematicError)
-        return json({ error: error.message }, 400);
-      console.error("Request failed", error);
-      return json({ error: "服务暂时不可用" }, 500);
+    const cors = corsHeaders(request, env);
+    if (request.method === "OPTIONS") {
+      if (!cors) return json({ error: "请求来源无效" }, 403);
+      return new Response(null, { status: 204, headers: cors });
     }
+    const response = await handleRequest(request, env);
+    if (!cors) return response;
+    const headers = new Headers(response.headers);
+    for (const [name, value] of Object.entries(cors)) headers.set(name, value);
+    return new Response(response.body, {
+      status: response.status,
+      statusText: response.statusText,
+      headers,
+    });
   },
 } satisfies ExportedHandler<Env>;

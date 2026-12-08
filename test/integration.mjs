@@ -199,6 +199,8 @@ test(
       200,
     );
     const cookie = exchanged.headers.get("set-cookie").split(";")[0];
+    const { token } = await exchanged.json();
+    assert.match(token, /^[A-Za-z0-9_-]{43}$/);
     assert.deepEqual(
       (
         await (
@@ -206,6 +208,35 @@ test(
         ).json()
       ).member,
       player,
+    );
+    assert.deepEqual(
+      (
+        await (
+          await fetch(`${base}/api/session`, {
+            headers: { Authorization: `Bearer ${token}` },
+          })
+        ).json()
+      ).member,
+      player,
+    );
+    const preflight = await checked(
+      await fetch(`${base}/api/items`, {
+        method: "OPTIONS",
+        headers: {
+          Origin: "https://tongcraft.github.io",
+          "Access-Control-Request-Method": "POST",
+          "Access-Control-Request-Headers": "authorization",
+        },
+      }),
+      204,
+    );
+    assert.equal(
+      preflight.headers.get("access-control-allow-origin"),
+      "https://tongcraft.github.io",
+    );
+    assert.match(
+      preflight.headers.get("access-control-allow-headers"),
+      /authorization/i,
     );
 
     const bytes = fixture();

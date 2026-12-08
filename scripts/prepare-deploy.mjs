@@ -5,6 +5,7 @@ const {
   SYNC_API_URL,
   CLOUDFLARE_ACCOUNT_ID,
   ALLOW_PUBLIC_PREVIEW,
+  FRONTEND_ORIGINS,
 } = process.env;
 if (!/^[0-9a-f-]{36}$/i.test(D1_DATABASE_ID || ""))
   throw new Error("Set D1_DATABASE_ID to the provisioned database UUID");
@@ -21,7 +22,10 @@ config.main = "../src/index.ts";
 config.assets.directory = "../web";
 config.d1_databases[0].migrations_dir = "../migrations";
 config.d1_databases[0].database_id = D1_DATABASE_ID;
-config.vars = sync ? { SYNC_API_URL: sync.origin } : {};
+config.vars = {
+  ...(sync ? { SYNC_API_URL: sync.origin } : {}),
+  ...(FRONTEND_ORIGINS ? { FRONTEND_ORIGINS } : {}),
+};
 await mkdir(".wrangler", { recursive: true });
 await writeFile(
   ".wrangler/deploy.json",

@@ -1,11 +1,49 @@
 import { build } from "esbuild";
-import { readFile, writeFile, mkdir, copyFile } from "node:fs/promises";
+import {
+  readFile,
+  writeFile,
+  mkdir,
+  copyFile,
+  readdir,
+} from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { unzipSync, zipSync } from "fflate";
+
+async function sourceFiles(directory) {
+  const files = [];
+  for (const entry of await readdir(directory, { withFileTypes: true })) {
+    const path = `${directory}/${entry.name}`;
+    if (entry.isDirectory()) files.push(...(await sourceFiles(path)));
+    else if (entry.isFile()) files.push(path);
+  }
+  return files;
+}
+
+const buildHash = createHash("sha256");
+for (const file of [
+  ...(await sourceFiles("client")),
+  ...(await sourceFiles("shared")),
+  "config/minecraft-assets.json",
+  "package-lock.json",
+  "scripts/build-renderer.mjs",
+].sort())
+  buildHash
+    .update(file)
+    .update("\0")
+    .update(await readFile(file));
+const buildId = buildHash.digest("hex").slice(0, 16);
 
 const pin = JSON.parse(await readFile("config/minecraft-assets.json", "utf8"));
 await mkdir(".wrangler/assets", { recursive: true });
 await mkdir("web/assets", { recursive: true });
+await writeFile(
+  "web/asset-version.json",
+  JSON.stringify({
+    id: buildId,
+    minecraft: pin.version,
+    builtAt: new Date().toISOString(),
+  }) + "\n",
+);
 async function pinnedAsset(spec, extension) {
   const path = `.wrangler/assets/${spec.sha1}.${extension}`;
   let bytes = await readFile(path).catch(() => null);
@@ -70,6 +108,15 @@ await build({
   sourcemap: true,
   legalComments: "linked",
 });
+const rendererPath = "web/assets/renderSchematic.js";
+const rendererSource = await readFile(rendererPath, "utf8");
+const wasmName = "block_model_renderer_bg.wasm";
+if (!rendererSource.includes(wasmName))
+  throw new Error("Renderer bundle no longer references the wasm file");
+await writeFile(
+  rendererPath,
+  rendererSource.replaceAll(wasmName, `${wasmName}?v=${buildId}`),
+);
 console.log(
-  `Built exact schematic renderer and ${Object.keys(files).length} Minecraft assets.`,
+  `Built exact schematic renderer (${buildId}) and ${Object.keys(files).length} Minecraft assets.`,
 );

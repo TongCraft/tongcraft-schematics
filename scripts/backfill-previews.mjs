@@ -200,7 +200,9 @@ const server = createServer(async (request, response) => {
     } else if (request.method === "GET" && path === "/") {
       response.writeHead(200, { "Content-Type": "text/html; charset=utf-8" })
         .end(`<!doctype html><meta charset="utf-8"><title>TongCraft 旧素材补图</title><style>body{font:16px sans-serif;background:#f5f5f3;padding:24px}img{width:384px}article{display:inline-block;vertical-align:top;margin:12px}</style><h1>现有素材渲染图</h1><p id="status">开始生成…</p><main id="images"></main><script type="module">
-        import { generatePreview } from '/assets/renderSchematic.js';
+        const version = await fetch('/asset-version.json').then(r=>r.ok?r.json():null).then(d=>d?.id??'').catch(()=> '');
+        const { generatePreview, setAssetVersion } = await import('/assets/renderSchematic.js?v=' + encodeURIComponent(version));
+        setAssetVersion(version);
         const items = ${JSON.stringify(items).replaceAll("<", "\\u003c")};
         const label = document.querySelector('#status');
         const report = (body) => fetch('/status',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});

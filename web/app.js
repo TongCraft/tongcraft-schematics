@@ -1,3 +1,4 @@
+import { apiUrl, assetUrl, loadAssetVersion } from "./asset-version.js";
 import { loadBlockNames, materialName, materialsCsv } from "./materials.js";
 
 const $ = (selector) => document.querySelector(selector);
@@ -5,6 +6,7 @@ const grid = $("#itemGrid");
 const status = $("#catalogStatus");
 const state = {
   member: null,
+  token: "",
   page: 1,
   total: 0,
   loginAvailable: true,
@@ -12,20 +14,50 @@ const state = {
   tag: "",
   loading: false,
 };
+const TOKEN_KEY = "tongcraft-library-token";
+const CROSS_ORIGIN = Boolean((window.TONGCRAFT_API_BASE || "").trim());
+
+function readToken() {
+  try {
+    return sessionStorage.getItem(TOKEN_KEY) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function saveToken(token) {
+  state.token = token;
+  try {
+    if (token) sessionStorage.setItem(TOKEN_KEY, token);
+    else sessionStorage.removeItem(TOKEN_KEY);
+  } catch {
+    /* Storage may be unavailable in private contexts. */
+  }
+}
+
+saveToken(readToken());
 let toastTimer;
 let searchTimer;
-let rendererModule;
+let rendererPromise;
 let detailController;
 let detailViewer;
 let localFileUrl;
 const getRenderer = () =>
-  (rendererModule ??= import("/assets/renderSchematic.js"));
+  (rendererPromise ??= (async () => {
+    const version = await loadAssetVersion();
+    const module = await import(
+      assetUrl("/assets/renderSchematic.js", version)
+    );
+    module.setAssetBase?.(window.TONGCRAFT_API_BASE || "");
+    module.setAssetVersion?.(version);
+    return module;
+  })());
 
 function savedPreview(entry, className) {
   const frame = element("div", className);
   if (entry.previewUrl) {
     const image = element("img");
-    image.src = entry.previewUrl;
+    image.src = apiUrl(entry.previewUrl);
     image.alt = `${entry.title} 的投影渲染图`;
     image.loading = "lazy";
     image.decoding = "async";
@@ -58,6 +90,13 @@ async function mountPreview(area, entry, localBytes, interactive = false) {
     const tools = element("div", "preview-tools");
     const view = element("button", "button", "旋转 / 分层查看 3D");
     view.type = "button";
+    const preload = () => {
+      getRenderer()
+        .then((renderer) => renderer.preload?.())
+        .catch(() => {});
+    };
+    view.addEventListener("pointerenter", preload, { once: true });
+    view.addEventListener("focus", preload, { once: true });
     view.addEventListener(
       "click",
       () => {
@@ -71,7 +110,7 @@ async function mountPreview(area, entry, localBytes, interactive = false) {
     tools.append(view);
     if (entry.previewUrl) {
       const save = element("a", "button", "保存渲染图");
-      save.href = entry.previewUrl;
+      save.href = apiUrl(entry.previewUrl);
       save.download = `${entry.title.replace(/[\\/:*?"<>|]/g, "_")}-预览.png`;
       tools.append(save);
     }
@@ -113,7 +152,12 @@ async function mountPreview(area, entry, localBytes, interactive = false) {
   }
   area.append(viewport, tools, message);
   const renderer = await getRenderer();
-  const bytes = localBytes ?? (await renderer.loadSchematic(entry));
+  const bytes =
+    localBytes ??
+    (await renderer.loadSchematic({
+      ...entry,
+      downloadUrl: apiUrl(entry.downloadUrl),
+    }));
   if (controller.signal.aborted) return;
   const build = async (resourcePack) => {
     detailViewer?.dispose();
@@ -200,9 +244,12 @@ function toast(message) {
 }
 
 async function api(path, options = {}) {
-  const response = await fetch(path, {
-    credentials: "same-origin",
+  const headers = new Headers(options.headers);
+  if (state.token) headers.set("Authorization", `Bearer ${state.token}`);
+  const response = await fetch(apiUrl(path), {
+    credentials: CROSS_ORIGIN ? "omit" : "same-origin",
     ...options,
+    headers,
   });
   const data = await response.json().catch(() => ({}));
   if (!response.ok)
@@ -266,7 +313,7 @@ function card(entry) {
   detail.type = "button";
   detail.addEventListener("click", () => openDetail(entry.id));
   const download = element("a", "", "下载投影");
-  download.href = entry.downloadUrl;
+  download.href = apiUrl(entry.downloadUrl);
   actions.append(detail, download);
   article.append(art, body, actions);
   return article;
@@ -361,16 +408,18 @@ async function openDetail(id, localEntry, localBytes) {
     info.append(element("p", "detail-hash", `SHA-256  ${entry.sha256}`));
     const actions = element("div", "detail-actions");
     const download = element("a", "button button-primary", "下载 .litematic");
-    download.href = entry.downloadUrl;
+    download.href = apiUrl(entry.downloadUrl);
     if (localEntry) download.download = `${entry.title}.litematic`;
     actions.append(download);
     const share = element("button", "button", "复制链接");
     share.type = "button";
     share.hidden = Boolean(localEntry);
     share.addEventListener("click", async () => {
-      await navigator.clipboard.writeText(
-        `${location.origin}/items/${entry.id}`,
-      );
+      const url = new URL(location.href);
+      url.pathname = url.pathname.replace(/\/items\/[^/]+\/?$/, "/");
+      url.search = `?item=${entry.id}`;
+      url.hash = "";
+      await navigator.clipboard.writeText(url.toString());
       toast("链接已复制");
     });
     actions.append(share);
@@ -579,6 +628,7 @@ async function start() {
     if (!state.member) return show($("#loginDialog"));
     try {
       await api("/api/session", { method: "DELETE" });
+      saveToken("");
       setMember(null);
       toast("已退出网页登录");
     } catch (error) {
@@ -632,6 +682,7 @@ async function start() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ ticket }),
       });
+      if (data.token) saveToken(data.token);
       setMember(data.member);
       toast(`欢迎回来，${data.member.name}`);
     } catch (error) {
@@ -640,13 +691,18 @@ async function start() {
     }
   } else {
     try {
-      setMember((await api("/api/session")).member);
+      const member = (await api("/api/session")).member;
+      if (!member) saveToken("");
+      setMember(member);
     } catch {
+      saveToken("");
       setMember(null);
     }
   }
   await loadItems();
-  const detailId = location.pathname.match(/^\/items\/([a-f0-9-]{36})$/)?.[1];
+  const detailId =
+    new URLSearchParams(location.search).get("item") ??
+    location.pathname.match(/\/items\/([a-f0-9-]{36})$/)?.[1];
   if (detailId) await openDetail(detailId);
 }
 

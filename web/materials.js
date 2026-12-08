@@ -1,7 +1,12 @@
+import { assetUrl, loadAssetVersion } from "./asset-version.js";
+
 let namesPromise;
 
 export function loadBlockNames() {
-  namesPromise ??= fetch("/assets/block-names.zh-CN.json")
+  namesPromise ??= loadAssetVersion()
+    .then((version) =>
+      fetch(assetUrl("/assets/block-names.zh-CN.json", version)),
+    )
     .then(async (response) => {
       if (!response.ok) throw new Error("中文方块名称加载失败，请刷新重试");
       const data = await response.json();

@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>TongCraft 投影素材库</title>
+  </head>
+  <body>
+    <p id="message">正在跳转…</p>
+    <script>
+      const segments = location.pathname.split("/").filter(Boolean);
+      const root =
+        segments[0] === "items" || segments.length < 2
+          ? "/"
+          : `/${segments[0]}/`;
+      const item = location.pathname.match(/\/items\/([a-f0-9-]{36})\/?$/);
+      if (item) location.replace(`${root}?item=${item[1]}`);
+      else {
+        const link = document.createElement("a");
+        link.href = root;
+        link.textContent = "返回素材库";
+        document
+          .querySelector("#message")
+          .replaceChildren("页面不存在，", link);
+      }
+    </script>
+  </body>
+</html>

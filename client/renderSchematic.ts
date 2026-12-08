@@ -6,6 +6,7 @@ import {
   disposeCache,
   type AssetsInput,
 } from "block-model-renderer";
+import { BenchmarkSession, createBenchmarkSession } from "./benchmark";
 import {
   MAX_FILE_BYTES,
   MAX_NBT_BYTES,
@@ -21,7 +22,39 @@ import {
 } from "../shared/render-layers";
 import type { SceneHandle } from "block-model-renderer";
 
-configure({ THREE, assetsUrl: "/assets/renderer.zip" });
+let assetVersion = "";
+let assetBase = "";
+let configured = false;
+function assetUrl(path: string) {
+  const url = `${assetBase}${path}`;
+  return assetVersion ? `${url}?v=${encodeURIComponent(assetVersion)}` : url;
+}
+function configureRenderer() {
+  if (configured) return;
+  configure({ THREE, assetsUrl: assetUrl("/assets/renderer.zip") });
+  configured = true;
+}
+/** Point static renderer assets at the split API origin. */
+export function setAssetBase(base: string) {
+  const clean = base.replace(/\/+$/, "");
+  if (clean === assetBase) return;
+  assetBase = clean;
+  configured = false;
+  configureRenderer();
+}
+/** Set before the first render so every generated asset URL is immutable. */
+export function setAssetVersion(version: string) {
+  if (version === assetVersion) return;
+  assetVersion = version;
+  configured = false;
+  configureRenderer();
+}
+/** Warm the pinned resource bundle before the visitor commits to 3D. */
+export function preload(): void {
+  void assets().catch(() => {
+    /* A real render will report the error. */
+  });
+}
 let defaultAssets: Promise<AssetsInput> | undefined;
 let defaultMetadata: Promise<{ version: string; sha1: string }> | undefined;
 let vanillaBytes: Uint8Array;
@@ -40,6 +73,8 @@ export interface RenderOptions {
   width?: number;
   height?: number;
   pixelRatio?: number;
+  /** Drop CPU-side geometry after GPU upload; the viewer cannot be repacked. */
+  release?: boolean;
 }
 export interface Viewer {
   schematic: Schematic;
@@ -51,7 +86,7 @@ export interface Viewer {
 const abort = (signal?: AbortSignal) => signal?.throwIfAborted();
 
 function minecraftMetadata() {
-  defaultMetadata ??= fetch("/assets/minecraft.json")
+  defaultMetadata ??= fetch(assetUrl("/assets/minecraft.json"))
     .then(async (response) => {
       if (!response.ok) throw new Error("无法载入 Minecraft 资源，请重试");
       return response.json() as Promise<{ version: string; sha1: string }>;
@@ -64,6 +99,7 @@ function minecraftMetadata() {
 }
 
 async function assets(pack?: File): Promise<AssetsInput> {
+  configureRenderer();
   if (pack) {
     if (pack.size > 64 * 1024 * 1024) throw new Error("资源包不能超过 64 MiB");
     await assets();
@@ -78,7 +114,7 @@ async function assets(pack?: File): Promise<AssetsInput> {
   }
   defaultAssets ??= (async () => {
     const [response, { version }] = await Promise.all([
-      fetch("/assets/vanilla.zip"),
+      fetch(assetUrl("/assets/vanilla.zip")),
       minecraftMetadata(),
     ]);
     if (!response.ok) throw new Error("无法载入 Minecraft 资源，请重试");
@@ -168,11 +204,24 @@ export async function renderSchematic(
   options: RenderOptions = {},
 ): Promise<Viewer> {
   const { signal, onProgress = () => {} } = options;
+  const release = options.release ?? options.interactive !== false;
+  const benchmark = createBenchmarkSession();
+  benchmark?.mark("start", 0);
   abort(signal);
   onProgress("读取投影与 Minecraft 资源…");
+  const decodeStart = performance.now();
+  const decodePromise = decodeSchematic(compressed).then((value) => {
+    benchmark?.mark("decode", performance.now() - decodeStart);
+    return value;
+  });
+  const assetsStart = performance.now();
+  const assetsPromise = assets(options.resourcePack).then((value) => {
+    benchmark?.mark("assets", performance.now() - assetsStart);
+    return value;
+  });
   const [schematic, resources] = await Promise.all([
-    decodeSchematic(compressed),
-    assets(options.resourcePack),
+    decodePromise,
+    assetsPromise,
   ]);
   let renderer: THREE.WebGLRenderer;
   try {
@@ -222,13 +271,17 @@ export async function renderSchematic(
     canvas.remove();
     if (options.resourcePack) void pending.then(() => disposeCache(resources));
     signal?.removeEventListener("abort", cleanup);
+    benchmark?.finish();
   };
   signal?.addEventListener("abort", cleanup, { once: true });
   try {
+    let lastStage = "";
+    const buildStart = performance.now();
     handle =
       options.interactive === false
         ? await buildSchematicScene(schematic, resources, {
             animate: false,
+            release,
             shouldCancel: () => Boolean(signal?.aborted || disposed),
             onProgress(stage, done, total) {
               const labels = {
@@ -237,6 +290,10 @@ export async function renderSchematic(
                 build: "构建完整结构",
                 optimize: "合并可见表面",
               };
+              if (stage.name !== lastStage) {
+                lastStage = stage.name;
+                benchmark?.event(`stage ${stage.name}`);
+              }
               onProgress(
                 `${labels[stage.name]} ${Math.round((done / Math.max(1, total)) * 100)}%`,
               );
@@ -247,7 +304,15 @@ export async function renderSchematic(
             animate: true,
             shouldCancel: () => Boolean(signal?.aborted || disposed),
             onProgress,
+            release,
+            onBuildProgress(stage) {
+              if (stage.name !== lastStage) {
+                lastStage = stage.name;
+                benchmark?.event(`stage ${stage.name}`);
+              }
+            },
           });
+    benchmark?.mark("build", performance.now() - buildStart);
     if (!handle || disposed || signal?.aborted) {
       await handle?.dispose();
       handle = null;
@@ -312,6 +377,87 @@ export async function renderSchematic(
       // sorting only for reset/capture, not on every damping frame.
     }
     reset();
+    benchmark?.mark("firstFrame");
+    if (benchmark) {
+      const session = benchmark;
+      const currentHandle = handle;
+      session.attach(
+        () => {
+          const layered =
+            currentHandle instanceof LayeredScene ? currentHandle : null;
+          const staticHandle =
+            currentHandle instanceof LayeredScene ? null : currentHandle;
+          const gl = renderer.getContext();
+          const debugInfo = gl.getExtension("WEBGL_debug_renderer_info");
+          let cpuMeshes = 0;
+          let cpuReleased = 0;
+          currentHandle.group.traverse((object) => {
+            const mesh = object as THREE.Mesh;
+            if (!mesh.isMesh || !mesh.geometry) return;
+            cpuMeshes++;
+            if (!mesh.geometry.attributes.position?.array) cpuReleased++;
+          });
+          return {
+            mode: session.mode,
+            startedAt: new Date(
+              Date.now() - (performance.now() - session.started),
+            ).toISOString(),
+            timings: { ...session.timings },
+            scene: {
+              blocks: schematic.solidBlocks,
+              regions: schematic.regions.length,
+              materials: schematic.materials.length,
+              bands: layered?.index.bands.length ?? 1,
+              visibleBlocks: layered
+                ? layered.visibleBlocks
+                : (staticHandle?.blockPalette.length ?? 0),
+              bodyBuilds: layered?.stats.bodyBuilds ?? 0,
+              boundaryBuilds: layered?.stats.boundaryBuilds ?? 0,
+              cacheHits: layered?.stats.cacheHits ?? 0,
+              cacheEntries: layered?.cacheEntries ?? 0,
+              cacheBytes: layered?.stats.cacheBytes ?? 0,
+              geometryBytes: layered?.stats.geometryBytes ?? 0,
+              release,
+              cpuMeshes,
+              cpuReleased,
+              drawCalls:
+                layered?.stats.drawCalls ?? staticHandle?.drawCalls ?? 0,
+              tris: layered?.stats.tris ?? staticHandle?.tris ?? 0,
+              layer: layered?.currentLayer ?? null,
+            },
+            renderer: {
+              calls: renderer.info.render.calls,
+              triangles: renderer.info.render.triangles,
+              lines: renderer.info.render.lines,
+              points: renderer.info.render.points,
+              geometries: renderer.info.memory.geometries,
+              textures: renderer.info.memory.textures,
+              programs: renderer.info.programs?.length ?? 0,
+            },
+            webgl: {
+              vendor: debugInfo
+                ? String(gl.getParameter(debugInfo.UNMASKED_VENDOR_WEBGL))
+                : "",
+              renderer: debugInfo
+                ? String(gl.getParameter(debugInfo.UNMASKED_RENDERER_WEBGL))
+                : "",
+            },
+            memory: session.memoryInfo(),
+            canvas: {
+              width: canvas.width,
+              height: canvas.height,
+              pixelRatio: renderer.getPixelRatio(),
+            },
+            wasm: session.wasm,
+            longTasks: session.reportLongTasks(),
+            events: [...session.events],
+          };
+        },
+        container.closest<HTMLElement>("dialog[open]") ?? document.body,
+      );
+    }
+    readyMessage();
+    benchmark?.mark("ready");
     resize = new ResizeObserver(() => {
       const { width, height } = dimensions(),
         halfHeight = (camera.top - camera.bottom) / 2,
@@ -329,7 +475,6 @@ export async function renderSchematic(
         controls?.update();
         renderer.render(scene, camera);
       });
-    readyMessage();
     return {
       schematic,
       reset,
@@ -339,23 +484,35 @@ export async function renderSchematic(
         if (!layers) return Promise.reject(new Error("静态预览不支持分层"));
         cancelPrefetch();
         onProgress("正在载入分层…");
-        return layers!.set(y).catch((error) => {
-          if (!disposed) onProgress(`分层更新失败：${error.message}`);
-          throw error;
-        });
+        const start = performance.now();
+        return layers!.set(y).then(
+          () => {
+            benchmark?.mark("layer", performance.now() - start);
+          },
+          (error) => {
+            benchmark?.mark("layer", performance.now() - start);
+            if (!disposed) onProgress(`分层更新失败：${error.message}`);
+            throw error;
+          },
+        );
       },
       capture: async () => {
-        await layers?.settled();
-        return new Promise((resolve, reject) => {
-          if (disposed) return reject(new Error("预览已关闭"));
-          handle!.sortTranslucent(camera);
-          renderer.render(scene, camera);
-          canvas.toBlob(
-            (blob) =>
-              blob ? resolve(blob) : reject(new Error("无法导出预览图")),
-            "image/png",
-          );
-        });
+        const start = performance.now();
+        try {
+          await layers?.settled();
+          return await new Promise((resolve, reject) => {
+            if (disposed) return reject(new Error("预览已关闭"));
+            handle!.sortTranslucent(camera);
+            renderer.render(scene, camera);
+            canvas.toBlob(
+              (blob) =>
+                blob ? resolve(blob) : reject(new Error("无法导出预览图")),
+              "image/png",
+            );
+          });
+        } finally {
+          benchmark?.mark("capture", performance.now() - start);
+        }
       },
     };
   } catch (error) {

@@ -26,6 +26,12 @@ interface LayeredOptions {
   animate?: boolean;
   shouldCancel?: () => boolean;
   onProgress?: (text: string) => void;
+  onBuildProgress?: (
+    stage: { index: number; count: number; name: string },
+    done: number,
+    total: number,
+  ) => void;
+  release?: boolean;
   cacheBytes?: number;
   cacheEntries?: number;
 }
@@ -57,6 +63,9 @@ export class LayeredScene {
     cacheHits: 0,
     boundaryBlocks: 0,
     cacheBytes: 0,
+    geometryBytes: 0,
+    drawCalls: 0,
+    tris: 0,
   };
   private bodies: { band: LayerBand; handle: SceneHandle }[] = [];
   private cache = new Map<string, Piece>();
@@ -82,6 +91,12 @@ export class LayeredScene {
   get visibleBlocks() {
     return this.index.count(this.currentY);
   }
+  get currentLayer() {
+    return this.currentY;
+  }
+  get cacheEntries() {
+    return this.cache.size;
+  }
   private build(slice: Schematic, cancelled: () => boolean) {
     // sliceMs is supported by the installed renderer, but omitted from its
     // public declarations. Keep work slices short during interactive loads.
@@ -91,6 +106,9 @@ export class LayeredScene {
       sliceMs: 4,
       shouldCancel: () =>
         this.closed || cancelled() || Boolean(this.options.shouldCancel?.()),
+      onProgress: (stage, done, total) =>
+        this.options.onBuildProgress?.(stage, done, total),
+      release: this.options.release ?? false,
     };
     return buildSchematicScene(slice, this.assets, options, true);
   }
@@ -106,6 +124,9 @@ export class LayeredScene {
         this.bodies.push({ band, handle });
         this.group.add(handle.group);
         this.stats.bodyBuilds++;
+        this.stats.geometryBytes += geometryBytes(handle.group);
+        this.stats.drawCalls += handle.drawCalls;
+        this.stats.tris += handle.tris;
         this.options.onProgress?.(
           `加载主体 ${this.bodies.length}/${this.index.bands.length}`,
         );
@@ -162,6 +183,9 @@ export class LayeredScene {
         this.stats.boundaryBlocks +=
           this.index.count(high) - this.index.count(low - 1);
         this.stats.cacheBytes += piece.bytes;
+        this.stats.geometryBytes += piece.bytes;
+        this.stats.drawCalls += handle.drawCalls;
+        this.stats.tris += handle.tris;
         return piece;
       });
     this.queue = task;

@@ -2,7 +2,7 @@
 
 一个面向 TongCraft 玩家、可在网页和 [TongCraft Sync](https://github.com/TongCraft/tongcraft-sync) 模组中浏览的 `.litematic` 素材库。网页公开浏览和下载；已通过 Sync 邀请的成员可以上传，校验成功后立即公开。项目代码放在 GitHub，蓝图文件放在 Cloudflare R2，目录和网页会话放在 D1。
 
-测试站点：[投影素材库](https://library.weiuou.top) · [同步服务状态](https://sync.weiuou.top/health)。
+测试站点：[投影素材库前端](https://tongcraft.github.io/tongcraft-schematics/) · [Cloudflare API](https://tongcraft-schematics.3159415804.workers.dev/api/health) · [旧地址](https://library.weiuou.top) · [同步服务状态](https://sync.weiuou.top/health)。
 
 ## 架构
 
@@ -11,11 +11,12 @@ Minecraft 客户端 ── 正版会话证明 ──> TongCraft Sync 服务
        │                                  │
        └── 浏览、下载公开目录              └── 一次性网页登录票据
                    │                         │
-网页 ──────────────┴────> Cloudflare Worker ─┼── D1：目录、会话
-                                            └── R2：.litematic 文件与 PNG 渲染图
+GitHub Pages 前端 ── CORS / Bearer ──> Cloudflare Worker ─┼── D1：目录、会话
+       │                                                     └── R2：投影文件与 PNG 渲染图
+       └── 3D 资源（renderer/vanilla/wasm）也由 Worker Assets 提供
 ```
 
-登录时，模组从 Sync 服务领取五分钟有效的一次性链接。浏览器把链接片段中的票据交给 Worker；Worker 向 Sync 服务兑换已验证的玩家身份，再发放一小时的 HttpOnly 网页会话。Sync 的完整编辑令牌和 Minecraft access token 不会进入网页。公共素材与共享投影是不同概念：下载素材不会自动在游戏服务器放置或发布投影。
+登录时，模组从 Sync 服务领取五分钟有效的一次性链接。浏览器把链接片段中的票据交给 Worker；Worker 向 Sync 服务兑换已验证的玩家身份，再返回一小时有效的 `token`（同时保留同源 HttpOnly Cookie）。GitHub Pages 前端把 token 放在 `sessionStorage`，通过 `Authorization: Bearer` 调用 API；API 读取 Bearer 或同源 Cookie。Sync 的完整编辑令牌和 Minecraft access token 不会进入网页。公共素材与共享投影是不同概念：下载素材不会自动在游戏服务器放置或发布投影。
 
 ## 本地开发
 
@@ -46,6 +47,10 @@ node scripts/local-preview.mjs "/path/to/example.litematic"
 `npm run build` 在构建时下载校验固定版本的 Minecraft 客户端及中文语言文件，并提取模型、纹理和方块名称。资源与渲染代码由本站静态资源提供，运行时不依赖第三方 CDN，也不写入 R2；生成文件在 `web/assets/`，不提交 Git。当前默认原版资源为 26.2；可选择本地资源包 `.zip` 或客户端 `.jar`。默认生物群系色调和展示光照可能与游戏环境不同，普通实体和告示牌文字暂不渲染。
 
 网页上传时在上传者浏览器中用默认原版资源生成一张 768 × 480 PNG，随原文件一起保存到 R2。列表与详情直接显示这张图，不下载原投影或初始化 WebGL；详情点击「旋转 / 分层查看 3D」后才加载交互预览。图片使用 24 小时的浏览器与边缘缓存，缓存命中不额外读取 R2。旧素材和未携带图片的 API 上传显示占位图，仍可下载、放置或主动查看 3D。关闭交互详情会取消构建并释放 WebGL 资源。游戏内以自适应多列卡片展示目录，详情页提供下载和放置，并在本地磁盘缓存渲染图。
+
+构建会生成 `web/asset-version.json`，网页用该版本号请求 `/assets/*`。Cloudflare 对 `/assets/*` 设置一年 `immutable` 缓存，版本文件本身不缓存；部署新资源后版本号变化，浏览器会改用新 URL。3D 按钮在 `pointerenter`/`focus` 时预取资源，减少点击后的等待。
+
+在 3D 预览地址后加 `?debug=1` 可打开基准面板，记录资源、解析、构建、首帧、draw calls/tris、堆内存、long task 和 wasm 状态，并可复制 JSON。交互预览默认向渲染器传入 `release: true`，在 GPU 上传后释放不透明几何的 CPU 副本；本机 447k 方块样本在强制 GC 后堆内存约从 115 MiB 降到 49 MiB。代价是 WebGL context 丢失后该场景不能恢复，需要重新打开预览。
 
 部署此版本前须应用 `0004_preview_images.sql` 迁移。图片上限为 512 KiB、1024 × 1024；图像计入存储额度，带图上传计两次 R2 写入。删除素材同时删除图片并释放两者的容量；上传失败同样清理两者。
 
@@ -97,6 +102,16 @@ Cloudflare Worker 的 Custom Domain 会为 `library.weiuou.top` 创建相应 DNS
 ### GitHub CI/CD
 
 每次提交和 PR 运行类型检查、蓝图校验测试、Wrangler 打包检查和依赖审计。设置仓库变量 `DEPLOY_ENABLED=true`、`CLOUDFLARE_ACCOUNT_ID`、`D1_DATABASE_ID`，再设置 `SYNC_API_URL`（完整站点）或 `ALLOW_PUBLIC_PREVIEW=true`（只读预览），并设置仓库密钥 `CLOUDFLARE_API_TOKEN` 后，`main` 分支通过检查就会自动迁移 D1 并部署 Worker。请使用仅具备这些资源所需权限的 Cloudflare API Token。
+
+### GitHub Pages 前端
+
+[pages.yml](../.github/workflows/pages.yml) 把 `web/` 中的静态前端发布到 GitHub Pages，默认地址是 `https://tongcraft.github.io/tongcraft-schematics/`。在仓库 **Settings → Pages → Source** 选择 **GitHub Actions** 后，推送到 `main` 或手动运行工作流即可。该工作流只发布 HTML/CSS/JS，不发布 `web/assets/`；3D 资源继续由 Cloudflare 提供。
+
+前端通过 `config.js` 读取后端地址。`pages.yml` 会用仓库变量 `TONGCRAFT_API_BASE` 生成这个文件，未设置时默认 `https://tongcraft-schematics.3159415804.workers.dev`。Cloudflare Worker 默认允许 `https://tongcraft.github.io` 的 CORS 请求；如果以后换用自定义前端域名，设置 Worker 变量 `FRONTEND_ORIGINS`（逗号分隔）即可，不需要改代码。
+
+Sync 服务的网页票据地址（`TONGCRAFT_LIBRARY_URL`，Cloudflare 版为 `LIBRARY_URL`）应指向 GitHub Pages 前端。模组内浏览目录仍可直接请求 Cloudflare API；如果要彻底不再使用个人域名，把模组的 `libraryUrl`/`tongcraft.libraryUrl` 指向 `https://tongcraft-schematics.3159415804.workers.dev`。旧地址 `library.weiuou.top` 保留为同源兼容入口，不再作为对外链接。
+
+GitHub Pages 不支持自定义响应头，因此前端页面没有 Cloudflare 的 CSP/HSTS；API 和静态资源仍受 Worker 的 `_headers` 约束。页面只加载同源脚本和配置的 Cloudflare 资源。
 
 ### 中国大陆访问
 

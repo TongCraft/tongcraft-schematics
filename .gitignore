@@ -7,3 +7,4 @@ output/
 .playwright-cli/
 *.log
 web/assets/
+web/asset-version.json

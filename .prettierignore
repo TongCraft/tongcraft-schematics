@@ -5,3 +5,4 @@ output/
 coverage/
 package-lock.json
 web/assets/
+web/asset-version.json

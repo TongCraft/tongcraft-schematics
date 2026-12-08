@@ -1,0 +1,45 @@
+name: Deploy GitHub Pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "web/**"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: github-pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy static library frontend
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Assemble frontend
+        env:
+          TONGCRAFT_API_BASE: ${{ vars.TONGCRAFT_API_BASE || 'https://tongcraft-schematics.3159415804.workers.dev' }}
+        run: |
+          mkdir -p dist
+          cp web/index.html web/app.js web/materials.js web/asset-version.js web/style.css web/favicon.svg web/404.html dist/
+          printf 'window.TONGCRAFT_API_BASE = "%s";\n' "$TONGCRAFT_API_BASE" > dist/config.js
+      - uses: actions/configure-pages@v5
+        with:
+          enablement: true
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist
+      - id: deployment
+        uses: actions/deploy-pages@v4
